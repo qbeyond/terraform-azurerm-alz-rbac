@@ -27,9 +27,57 @@ TODO: there is currently no stage variable so this module will run into errors w
 
 ## Required Permissions
 
-To manage PIM policies for Azure AD groups, the Service Principal requires [Graph Permission](https://registry.terraform.io/providers/hashicorp/azuread/latest/docs/resources/group_role_management_policy):
+When Terraform runs as a service principal, the module uses two separate sets
+of permissions:
 
-- `RoleManagementPolicy.ReadWrite.AzureADGroup`
+- The `azuread` provider uses **Microsoft Graph** to create and manage
+  Microsoft Entra ID groups and configure PIM for Groups policies.
+- The `azurerm` provider uses **Azure RBAC** to assign Azure roles to those
+  groups at existing management group or subscription scopes.
+
+### Microsoft Graph application permissions
+
+On the app registration used by the `azuread` provider, add the [Graph Permissions](https://registry.terraform.io/providers/hashicorp/azuread/latest/docs/resources/group_role_management_policy)
+below as **Application permissions**, not **Delegated permissions**, and grant
+admin consent in the target Entra tenant. 
+
+| Permission | When required | Purpose |
+| --- | --- | --- |
+| `Group.ReadWrite.All` | When Terraform creates and manages Entra ID groups | Allows the provider to manage groups throughout the Terraform lifecycle. This permission is tenant-wide; it is not restricted to the groups created by this module. |
+| `RoleManagementPolicy.ReadWrite.AzureADGroup` | When Terraform manages PIM for Groups policies | Allows the provider to manage PIM policy settings, such as activation duration, approval, and MFA requirements. It does not grant permission to create groups or make users eligible for group membership. |
+| `RoleManagement.ReadWrite.Directory` | Only when a group is created with `assignable_to_role = true` | Required in addition to the group permission when creating a group that can be assigned a Microsoft Entra directory role. Do not grant it for groups used only for Azure RBAC. |
+
+An Entra group does not need `assignable_to_role = true` to receive Azure
+`Owner`, `Contributor`, or `Reader`, or to be governed by PIM for Groups.
+
+See the AzureAD provider documentation for
+[`azuread_group`](https://registry.terraform.io/providers/hashicorp/azuread/latest/docs/resources/group)
+and
+[`azuread_group_role_management_policy`](https://registry.terraform.io/providers/hashicorp/azuread/latest/docs/resources/group_role_management_policy).
+
+
+### Azure RBAC permissions
+
+Assign **Role Based Access Control Administrator** to the service principal
+used by the `azurerm` provider at each target management group or subscription,
+or at the lowest common ancestor that covers all target scopes. Terraform needs
+to read role definitions and role assignments, create role assignments, and
+delete assignments during replacement or destroy.
+
+- If Terraform manages assignments on a management group itself, a grant on
+  one of its subscriptions is not sufficient. Grant access on that management
+  group or an ancestor.
+- Do not grant access at the Tenant Root Management Group unless Terraform
+  needs to manage assignments at that scope or across the entire hierarchy.
+- If the RBAC administrator assignment has a delegation condition, it must
+  allow Terraform to create and delete the configured assignments. For
+  example, a condition that allows only `Contributor` and `Reader` will block
+  any `Owner` assignments created by the module.
+
+An existing `Owner` or `User Access Administrator` assignment at the relevant
+scope can authorize the Azure role assignments, but neither is required if
+`Role Based Access Control Administrator` is granted.
+
 
 
 <!-- BEGIN_TF_DOCS -->

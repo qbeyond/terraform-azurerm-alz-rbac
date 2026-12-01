@@ -23,7 +23,11 @@ The `custom_assignments` input variable allows you to define custom groups and a
 
 TODO: there is currently no stage variable so this module will run into errors when you have no AAD premium license.
 
-**Important**: The `management_groups` variable reuses the structure of the `custom_landing_zone` variable from the [CAF module](https://github.com/Azure/terraform-azurerm-caf-enterprise-scale/wiki/%5BExamples%5D-Deploy-Custom-Landing-Zone-Archetypes)
+The `management_groups` input maps management group IDs to objects containing `display_name`. It can be populated from an existing AVM Azure Landing Zone, including custom management groups, without requiring the CAF module.
+
+The basic example discovers the root management group and its descendants, plus accessible, non-disabled subscriptions in that hierarchy. Set `alz_root_management_group_id` to the existing root's ID if it is not `alz`. Deploy the landing zone first: the example reads existing Azure resources and must know the discovered hierarchy when planning. Management groups outside the root, such as a separate `new` group, are not included. Subscription display names must be unique within the selected hierarchy because they are used as map keys and in generated group names. The Terraform identity must be able to read the hierarchy and subscriptions; inaccessible subscriptions will not be listed.
+
+The example also creates a custom Entra security group with the Security Reader role at the ALZ root; that assignment is inherited by descendants. This is an Azure RBAC assignment, so the group does not need to be assignable to Microsoft Entra directory roles. Review the resulting plan and permissions before applying.
 
 ## Required Permissions
 
@@ -84,37 +88,78 @@ scope can authorize the Azure role assignments, but neither is required if
 ## Usage
 
 ```hcl
-provider "azurerm" {
-  features {
-
+terraform {
+  required_providers {
+    azurerm = {
+      source  = "hashicorp/azurerm"
+      version = "~> 4.0"
+    }
+    azuread = {
+      source  = "hashicorp/azuread"
+      version = ">= 3.0.2"
+    }
   }
 }
 
-data "azurerm_subscription" "current" {
+provider "azurerm" {
+  features {}
+}
+
+variable "alz_root_management_group_id" {
+  description = "ID of the existing AVM Azure Landing Zone root management group."
+  type        = string
+  default     = "alz"
+}
+
+data "azurerm_subscriptions" "available" {}
+
+data "azurerm_management_group" "root" {
+  name = var.alz_root_management_group_id
+}
+
+data "azurerm_management_group" "descendants" {
+  for_each = toset(data.azurerm_management_group.root.all_management_group_ids)
+
+  name = basename(each.value)
 }
 
 locals {
-  subscriptions_map = {
-    "${data.azurerm_subscription.current.display_name}" = "${data.azurerm_subscription.current.subscription_id}"
+  alz_subscription_ids = toset([
+    for id in data.azurerm_management_group.root.all_subscription_ids : basename(id)
+  ])
+
+  subscriptions = {
+    for subscription in data.azurerm_subscriptions.available.subscriptions :
+    subscription.display_name => subscription.subscription_id
+    if subscription.state != "Disabled"
+    && subscription.state != "Deleted"
+    && contains(local.alz_subscription_ids, subscription.subscription_id)
   }
-  managements_map = {
-    "new" = {
-      display_name = "New"
+
+  management_groups = merge(
+    {
+      (data.azurerm_management_group.root.name) = {
+        display_name = data.azurerm_management_group.root.display_name
+      }
+    },
+    {
+      for id, group in data.azurerm_management_group.descendants :
+      basename(id) => { display_name = group.display_name }
     }
-  }
+  )
 }
 
 module "alz_rbac" {
   source = "../../"
 
-  subscriptions     = local.subscriptions_map
-  management_groups = local.managements_map
+  subscriptions     = local.subscriptions
+  management_groups = local.management_groups
 
   custom_groups = {
-    "AMG_ALZ_OWNER" = {
-      azuread_role_assignable = true
+    "AMG_ALZ_SECURITY_READER" = {
+      azuread_role_assignable = false
       role_assignments = {
-        "Owner" = ["mg:alz"]
+        "Security Reader" = ["mg:${data.azurerm_management_group.root.name}"]
       }
     }
   }
@@ -126,7 +171,7 @@ module "alz_rbac" {
 | Name | Version |
 |------|---------|
 | <a name="requirement_azuread"></a> [azuread](#requirement\_azuread) | >= 3.0.2 |
-| <a name="requirement_azurerm"></a> [azurerm](#requirement\_azurerm) | >= 3.108.0 |
+| <a name="requirement_azurerm"></a> [azurerm](#requirement\_azurerm) | ~> 4.0 |
 
 ## Inputs
 
@@ -134,7 +179,7 @@ module "alz_rbac" {
 |------|-------------|------|---------|:--------:|
 | <a name="input_custom_groups"></a> [custom\_groups](#input\_custom\_groups) | <pre>"<group_name>" = {<br/>  azuread_role_assignable = optional(bool)<br/>  role_assignments = {<br/>    "<role_assignment>" = ["<scope>"]<br/>  }<br/>  pim_settings = optional({...})  (individual PIM settings for this group)<br/>}</pre> | <pre>map(object({<br/>    security_enabled        = optional(bool, true)<br/>    azuread_role_assignable = optional(bool)<br/>    role_assignments        = map(list(string))<br/>    pim_settings            = optional(object({<br/>      max_duration          = optional(string, "PT10H")<br/>      require_justification = optional(bool, true)<br/>      require_approval      = optional(bool, false)<br/>      approver_group_id     = optional(string)<br/>    }))<br/>  }))</pre> | `{}` | no |
 | <a name="input_groups_config"></a> [groups\_config](#input\_groups\_config) | Optional config for AAD groups by scope and role | <pre>object({<br/>    subscriptions = optional(object({<br/>      owner = optional(object({<br/>        security_enabled   = optional(bool, true)<br/>        assignable_to_role = optional(bool, false)<br/>      }))<br/>      contributor = optional(object({<br/>        security_enabled   = optional(bool, true)<br/>        assignable_to_role = optional(bool, false)<br/>      }))<br/>      reader = optional(object({<br/>        security_enabled   = optional(bool, true)<br/>        assignable_to_role = optional(bool, false)<br/>      }))<br/>    }))<br/>    management_groups = optional(object({<br/>      owner = optional(object({<br/>        security_enabled   = optional(bool, true)<br/>        assignable_to_role = optional(bool, false)<br/>      }))<br/>      contributor = optional(object({<br/>        security_enabled   = optional(bool, true)<br/>        assignable_to_role = optional(bool, false)<br/>      }))<br/>      reader = optional(object({<br/>        security_enabled   = optional(bool, true)<br/>        assignable_to_role = optional(bool, false)<br/>      }))<br/>    }))<br/>  })</pre> | `{}` | no |
-| <a name="input_management_groups"></a> [management\_groups](#input\_management\_groups) | <pre>"<management_group_id>" = {                 (this variable is reusing the structure of the management groups for custom_landing_zones from the caf module )<br/>    displayName = "<management_group_name>"<br/>  }</pre> | <pre>map(object({<br/>    display_name = string<br/>  }))</pre> | `{}` | no |
+| <a name="input_management_groups"></a> [management\_groups](#input\_management\_groups) | <pre>"<management_group_id>" = {<br/>    display_name = "<management_group_name>"<br/>  }</pre> | <pre>map(object({<br/>    display_name = string<br/>  }))</pre> | `{}` | no |
 | <a name="input_pim_settings"></a> [pim\_settings](#input\_pim\_settings) | PIM settings configuration for Owner and Contributor roles | <pre>object({<br/>    owner = optional(object({<br/>      max_duration          = optional(string, "PT10H")<br/>      require_justification = optional(bool, true)<br/>      require_approval      = optional(bool, false)<br/>      approver_group_id     = optional(string)<br/>    }))<br/>    contributor = optional(object({<br/>      max_duration          = optional(string, "PT10H")<br/>      require_justification = optional(bool, true)<br/>      require_approval      = optional(bool, false)<br/>      approver_group_id     = optional(string)<br/>    }))<br/>  })</pre> | `{}` | no |
 | <a name="input_subscriptions"></a> [subscriptions](#input\_subscriptions) | Mapping of subscription names to subscription IDs. | `map(string)` | `{}` | no |
 ## Outputs

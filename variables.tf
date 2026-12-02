@@ -10,8 +10,8 @@ variable "management_groups" {
   }))
   description = <<-DOC
   ```
-    "<management_group_id>" = {                 (this variable is reusing the structure of the management groups for custom_landing_zones from the caf module )
-      displayName = "<management_group_name>"
+    "<management_group_id>" = {
+      display_name = "<management_group_name>"
     }
   ```
   DOC
